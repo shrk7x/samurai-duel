@@ -1,5 +1,7 @@
 # 剪影对决 · 武士 vs 牛仔（网页 Demo）
 
+**在线试玩**：https://shrk7x.github.io/samurai-duel/
+
 2D 横版剪影风格的 1v1 对决原型，核心围绕**攻击、格挡时机、架势破防**以及**武士连续弹反子弹时间**展开。
 
 纯单文件实现（HTML + Canvas + WebAudio），双击 `index.html` 或通过 GitHub Pages 即可直接游玩。
