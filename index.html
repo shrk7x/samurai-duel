@@ -1,0 +1,748 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>剪影对决 · 武士 vs 牛仔（Demo）</title>
+<style>
+  html,body{margin:0;height:100%;background:#0a0709;color:#f3e6cf;font-family:"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif}
+  #wrap{position:relative;width:min(100vw,calc(100vh*16/9));aspect-ratio:16/9;margin:0 auto;top:50%;transform:translateY(-50%)}
+  canvas{width:100%;height:100%;display:block;background:#000}
+  .overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:rgba(8,4,6,.86);text-align:center;gap:14px}
+  .overlay.hidden{display:none}
+  h1{margin:0;font-size:clamp(26px,5vw,52px);letter-spacing:.2em;font-weight:800}
+  h1 small{display:block;font-size:.3em;letter-spacing:.3em;color:#c9885a;margin-top:6px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:center;font-size:clamp(12px,1.7vw,18px)}
+  .row b{min-width:5em;color:#c9885a}
+  button{font:inherit;color:#f3e6cf;background:#1b1115;border:1px solid #5a3a33;padding:.5em 1.1em;border-radius:4px;cursor:pointer}
+  button.on{background:#9a2f2a;border-color:#ff8a5c;color:#fff}
+  button.go{background:#c0392b;border-color:#ff8a5c;font-size:1.3em;padding:.5em 2em;margin-top:8px;letter-spacing:.3em}
+  button:hover{border-color:#ff8a5c}
+  .help{font-size:clamp(11px,1.4vw,14px);color:#b9a58c;line-height:1.7;max-width:760px}
+  .help kbd{background:#2a1c20;border:1px solid #5a3a33;border-radius:3px;padding:0 .4em;color:#fff}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="960" height="540"></canvas>
+
+  <div id="menu" class="overlay">
+    <h1>剪影对决<small>SAMURAI × GUNSLINGER · 网页 Demo</small></h1>
+    <div class="row"><b>模式</b><span id="g-mode"></span></div>
+    <div class="row"><b>玩家 1</b><span id="g-p1"></span></div>
+    <div class="row"><b id="p2label">对手</b><span id="g-p2"></span></div>
+    <div class="row" id="diffrow"><b>难度</b><span id="g-diff"></span></div>
+    <div class="help" id="helptext"></div>
+    <button class="go" id="start">开 战</button>
+  </div>
+
+  <div id="end" class="overlay hidden">
+    <h1 id="endtitle"></h1>
+    <div class="row"><button class="go" id="again">再来一局</button><button id="tomenu">返回菜单</button></div>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* ============ 基础常量 ============ */
+const W = 960, H = 540, GY = 440, MINX = 70, MAXX = 890;
+const BULLET_Y = GY - 98;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const INK = '#05040a';
+
+/* ============ 音效（WebAudio 合成） ============ */
+let ac = null;
+function sfx(type) {
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const t = ac.currentTime, g = ac.createGain(); g.connect(ac.destination);
+    const tone = (f0, f1, d, wave = 'sine', vol = .2) => {
+      const o = ac.createOscillator(); o.type = wave; o.frequency.setValueAtTime(f0, t);
+      o.frequency.exponentialRampToValueAtTime(Math.max(30, f1), t + d);
+      const gg = ac.createGain(); gg.gain.setValueAtTime(vol, t); gg.gain.exponentialRampToValueAtTime(.001, t + d);
+      o.connect(gg); gg.connect(ac.destination); o.start(t); o.stop(t + d);
+    };
+    const noise = (d, vol = .25, hp = 1000) => {
+      const n = ac.sampleRate * d, buf = ac.createBuffer(1, n, ac.sampleRate), a = buf.getChannelData(0);
+      for (let i = 0; i < n; i++) a[i] = (Math.random() * 2 - 1) * (1 - i / n);
+      const s = ac.createBufferSource(); s.buffer = buf;
+      const f = ac.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = hp;
+      const gg = ac.createGain(); gg.gain.value = vol; s.connect(f); f.connect(gg); gg.connect(ac.destination); s.start(t);
+    };
+    if (type === 'swing') noise(.18, .18, 2500);
+    else if (type === 'hit') { noise(.15, .35, 300); tone(140, 50, .15, 'square', .2); }
+    else if (type === 'block') { tone(900, 700, .08, 'square', .12); noise(.06, .2, 3000); }
+    else if (type === 'perfect') { tone(1800, 2600, .25, 'triangle', .22); noise(.1, .25, 4000); }
+    else if (type === 'shot') { noise(.25, .5, 200); tone(200, 40, .2, 'sawtooth', .25); }
+    else if (type === 'tell') tone(300, 700, .25, 'sawtooth', .1);
+    else if (type === 'break') { tone(400, 80, .5, 'sawtooth', .25); noise(.3, .3, 500); }
+    else if (type === 'qte') { tone(1200, 200, .7, 'triangle', .25); noise(.3, .3, 3000); }
+    else if (type === 'go') tone(440, 880, .2, 'square', .12);
+  } catch (e) {}
+}
+
+/* ============ 菜单状态 ============ */
+const cfg = { mode: 'ai', p1: 'samurai', p2: 'cowboy', diff: 0.7 };
+const NAMES = { samurai: '武士', cowboy: '牛仔' };
+function mkBtns(id, opts, key) {
+  const box = document.getElementById(id); box.innerHTML = '';
+  opts.forEach(([label, val]) => {
+    const b = document.createElement('button'); b.textContent = label;
+    if (cfg[key] === val) b.className = 'on';
+    b.onclick = () => { cfg[key] = val; refreshMenu(); };
+    box.appendChild(b);
+  });
+}
+function refreshMenu() {
+  mkBtns('g-mode', [['人机对战', 'ai'], ['本地双人', '2p']], 'mode');
+  mkBtns('g-p1', [['🗡 武士', 'samurai'], ['🤠 牛仔', 'cowboy']], 'p1');
+  mkBtns('g-p2', [['🗡 武士', 'samurai'], ['🤠 牛仔', 'cowboy']], 'p2');
+  mkBtns('g-diff', [['简单', 0.4], ['普通', 0.7], ['困难', 1]], 'diff');
+  document.getElementById('p2label').textContent = cfg.mode === 'ai' ? '电脑' : '玩家 2';
+  document.getElementById('diffrow').style.display = cfg.mode === 'ai' ? '' : 'none';
+  document.getElementById('helptext').innerHTML =
+    '<kbd>A</kbd><kbd>D</kbd> 移动　<kbd>J</kbd> 攻击（牛仔：普通拔枪）　<kbd>K</kbd> 按住格挡　<kbd>L</kbd> 牛仔进入/退出快速拔枪姿势（姿势中 <kbd>J</kbd> 连射，最多连发 3 发）' +
+    (cfg.mode === '2p' ? '<br>玩家 2：<kbd>←</kbd><kbd>→</kbd> 移动　<kbd>,</kbd> 攻击　<kbd>.</kbd> 格挡　<kbd>/</kbd> 快速拔枪' : '') +
+    '<br>刚按下格挡的瞬间为「完美格挡」，会累积对方架势条；架势条打满即破防。<br>武士在子弹逼近时按攻击/格挡，时机越准越可能触发子弹时间。';
+}
+refreshMenu();
+
+/* ============ 游戏状态 ============ */
+let F = [], bullets = [], parts = [], texts = [], ghosts = [], RDT = .016;
+let phase = 'menu';             // menu | intro | fight | roundEnd | matchEnd
+let phaseT = 0, round = 1, wins = [0, 0];
+let banner = null, shake = 0, flash = 0, zoom = 1, timeScale = 1;
+
+function mkFighter(i, kind, ai) {
+  return {
+    i, kind, ai, x: i ? 660 : 300, face: i ? -1 : 1, hp: 100, posture: 0, pt: 0,
+    st: 'idle', t: 0, blockT: 0, blockCd: 0, hitDone: false, kb: 0, anim: 0, flashT: 0, muz: 0,
+    perfectFx: 0, qk: null, chain: false, chainN: 0, chainT: 0, dashTarget: null, ammo: 6, reload: 0, burst: 0, burstT: 0, shotLock: 0, cd: 0, in: { l: 0, r: 0, blk: 0 }, pr: { atk: 0, blk: 0, draw: 0 },
+    aiS: { cool: 1, blockHold: 0, react: -1, drawWait: 0, turtle: 0, volley: 0, planned: 0 }
+  };
+}
+function startMatch() {
+  wins = [0, 0]; round = 1; startRound();
+}
+function startRound() {
+  F = [mkFighter(0, cfg.p1, false), mkFighter(1, cfg.p2, cfg.mode === 'ai')];
+  bullets = []; parts = []; texts = []; ghosts = []; timeScale = 1; zoom = 1; flash = 0;
+  phase = 'intro'; phaseT = 1.6; sfx('go');
+  document.getElementById('menu').classList.add('hidden');
+  document.getElementById('end').classList.add('hidden');
+}
+document.getElementById('start').onclick = startMatch;
+document.getElementById('again').onclick = startMatch;
+document.getElementById('tomenu').onclick = () => {
+  phase = 'menu'; document.getElementById('end').classList.add('hidden'); document.getElementById('menu').classList.remove('hidden');
+};
+
+/* ============ 输入 ============ */
+const KEYS = {
+  0: { KeyA: 'l', KeyD: 'r', KeyJ: 'atk', KeyK: 'blk', KeyL: 'draw' },
+  1: { ArrowLeft: 'l', ArrowRight: 'r', Comma: 'atk', Period: 'blk', Slash: 'draw' }
+};
+addEventListener('keydown', e => {
+  if (['ArrowLeft', 'ArrowRight', 'Slash', 'Space'].includes(e.code)) e.preventDefault();
+  if (e.repeat || phase === 'menu') return;
+  for (const i of [0, 1]) {
+    const f = F[i]; if (!f || (i === 1 && f.ai)) continue;
+    const a = KEYS[i][e.code]; if (!a) continue;
+    if (a === 'l' || a === 'r' || a === 'blk') f.in[a] = 1;
+    if (a === 'atk' || a === 'blk' || a === 'draw') f.pr[a] = 0.12;
+  }
+});
+addEventListener('keyup', e => {
+  for (const i of [0, 1]) {
+    const f = F[i]; if (!f || (i === 1 && f.ai)) continue;
+    const a = KEYS[i][e.code]; if (a === 'l' || a === 'r' || a === 'blk') f.in[a] = 0;
+  }
+});
+
+/* ============ 特效工具 ============ */
+function spark(x, y, n, col, spd = 300) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, s = Math.random() * spd;
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, life: .3 + Math.random() * .3, max: .6, col, sz: 1 + Math.random() * 2.5, g: 500 });
+  }
+}
+function say(x, y, txt, col = '#fff', size = 26) { texts.push({ x, y, txt, col, size, life: 1.1, max: 1.1 }); }
+
+/* ============ 战斗逻辑 ============ */
+const other = f => F[1 - f.i];
+const alive = f => f.st !== 'dead';
+
+function postAdd(f, v) {
+  if (f.st === 'dead' || f.st === 'stagger') return;
+  f.posture = Math.min(100, f.posture + v); f.pt = 0;
+  if (f.posture >= 100) {
+    f.st = 'stagger'; f.t = 2.3; f.hitDone = true; f.in.blk = 0;
+    say(f.x, GY - 170, '破防！', '#ffd54a', 34); sfx('break'); shake = Math.max(shake, 10); flash = .25;
+  }
+}
+function hurt(t, dmg, post, dir, kb = 130) {
+  if (t.st === 'dead') return;
+  if (t.chain) {
+    banner = { txt: '连弹中断！', sub: '承受子弹伤害 -' + dmg, col: '#ff5a4a', life: 1.0 };
+  }
+  t.chain = false; t.chainN = 0; t.chainT = 0; t.dashTarget = null;
+  if (t.st === 'stagger') { dmg *= 2; say(t.x, GY - 150, '×2', '#ff6b4a', 22); }
+  else postAdd(t, post);
+  t.hp = Math.max(0, t.hp - dmg); t.flashT = .12; t.kb = dir * kb;
+  if (t.st !== 'stagger' && t.st !== 'dead') { t.st = 'hitstun'; t.t = .28; }
+  spark(t.x, GY - 90, 14, '#c91f1f'); sfx('hit'); shake = Math.max(shake, 7);
+  if (t.hp <= 0) kill(t);
+}
+function kill(t) {
+  t.st = 'dead'; t.t = 0; timeScale = .3; shake = 16; flash = .4;
+  const w = other(t); wins[w.i]++;
+  phase = 'roundEnd'; phaseT = 2.6;
+  bullets.forEach(b => b.dead = true);
+}
+
+function meleeResolve(a, t) {
+  const dist = Math.abs(a.x - t.x), dir = Math.sign(t.x - a.x) || 1;
+  sfx('swing');
+  if (dist > 105 || t.st === 'dead') return;
+  if (t.st === 'block') {
+    if (t.blockT < .15) {                         // 完美格挡
+      postAdd(a, 30); a.st = 'hitstun'; a.t = .38; a.kb = -dir * 220; t.perfectFx = .25;
+      spark((a.x + t.x) / 2, GY - 100, 26, '#ffe08a', 420); say(t.x, GY - 160, '完美格挡', '#ffe08a', 24);
+      sfx('perfect'); shake = Math.max(shake, 8);
+    } else {                                      // 普通格挡：无伤害，小幅累积架势
+      postAdd(t, 8); t.kb = dir * 90; spark((a.x + t.x) / 2, GY - 100, 8, '#ddd'); sfx('block');
+    }
+  } else hurt(t, 25, 12, dir);
+}
+
+function fireBullet(f, speed, dmg) {
+  const o = other(f);
+  bullets.push({ x: f.x + f.face * 44, vx: f.face * speed, owner: f, dmg, dead: false, rolled: false, qte: null, victim: null, speed });
+  f.muz = .08; sfx('shot'); shake = Math.max(shake, 3);
+  f.ammo--;
+  if (f.ammo <= 0) {                          // 弹尽：自动解除姿势，开始装填冷却
+    f.reload = 3; f.st = 'recover'; f.t = .5; say(f.x, GY - 160, '弹尽！装填中', '#ffb84a', 20);
+  }
+}
+
+function qteChance(d) { return Math.max(.1, Math.min(.92, .95 - Math.abs(d - 95) / 140 * .85)); }
+function qteTarget(f, b) {   // 子弹是否朝 f 飞来且处于判定范围
+  const d = Math.abs(b.x - f.x);
+  return b.owner !== f && !b.dead && !b.qte && Math.sign(b.vx) === Math.sign(f.x - b.x) && d <= 230 && d >= 25;
+}
+function tryQTE(f, kind) {
+  // 优先判定距离最近、朝 f 飞来且尚未判定过的子弹
+  let best = null;
+  for (const b of bullets) {
+    if (b.owner === f || b.rolled || b.dead) continue;
+    if (!qteTarget(f, b)) continue;
+    if (!best || Math.abs(b.x - f.x) < Math.abs(best.x - f.x)) best = b;
+  }
+  if (!best) return false;
+  const d = Math.abs(best.x - f.x), p = qteChance(d);
+  best.rolled = true;
+  const pct = Math.round(p * 100);
+  if (Math.random() < p) {
+    best.qte = kind; best.victim = f; f.st = 'qte'; f.qk = kind; f.t = 0; f.hitDone = true;
+    const grade = p >= .7 ? '完美时机！' : p >= .45 ? '好时机' : '惊险！';
+    const title = f.chain ? ('连弹 ×' + (f.chainN + 1) + ' ' + grade) : grade;
+    banner = { txt: title, sub: '触发子弹时间 · 成功率 ' + pct + '%', col: '#7fe3ff', life: 1.2 };
+    flash = .25; shake = 8; sfx('qte');
+    return true;
+  }
+  banner = { txt: f.chain ? '连弹失误！' : '时机失误', sub: '成功率仅 ' + pct + '% · 即将命中', col: '#ff6b5a', life: .9 };
+  shake = 4;
+  return false;
+}
+
+function updateFighter(f, dt) {
+  const o = other(f);
+  f.anim += dt; f.pt += dt; f.flashT = Math.max(0, f.flashT - dt); f.muz = Math.max(0, f.muz - dt);
+  f.perfectFx = Math.max(0, f.perfectFx - dt); f.blockCd = Math.max(0, f.blockCd - dt);
+  for (const k in f.pr) f.pr[k] = Math.max(0, f.pr[k] - dt);
+  if (f.reload > 0) { f.reload -= dt; if (f.reload <= 0) { f.ammo = 6; say(f.x, GY - 160, '装填完毕', '#9fe6ff', 18); } }
+  // 架势条恢复
+  if (f.pt > 1.5 && f.st !== 'stagger' && f.st !== 'dead') f.posture = Math.max(0, f.posture - 12 * dt);
+  // 击退衰减
+  f.x = Math.max(MINX, Math.min(MAXX, f.x + f.kb * dt)); f.kb *= Math.pow(.0005, dt);
+  if (f.dashTarget != null) {
+    const dd = f.dashTarget - f.x, step = 1700 * RDT;
+    ghosts.push({ s: Object.assign({}, f, { in: { l: 0, r: 0, blk: 0 } }), life: .25 });
+    if (Math.abs(dd) <= step) { f.x = f.dashTarget; f.dashTarget = null; } else f.x += Math.sign(dd) * step;
+  }
+  if (f.st === 'dead') { f.t += dt; return; }
+  if (f.st === 'idle' || f.st === 'block') f.face = Math.sign(o.x - f.x) || f.face;
+
+  if (f.kind === 'samurai' && ['idle', 'block', 'atk', 'recover'].includes(f.st) && (f.pr.atk > 0 || f.pr.blk > 0)) {
+    const kind = f.pr.atk > 0 ? 'atk' : 'blk';
+    if (tryQTE(f, kind)) { f.pr.atk = f.pr.blk = 0; return; }
+  }
+  switch (f.st) {
+    case 'stagger': f.t -= dt; if (f.t <= 0) { f.st = 'idle'; f.posture = 30; } return;
+    case 'hitstun': case 'recover': f.t -= dt; if (f.t <= 0) f.st = 'idle'; return;
+    case 'qte':
+      f.t += dt;
+      if (f.chain && (f.pr.atk > 0 || f.pr.blk > 0)) {
+        const kind = f.pr.atk > 0 ? 'atk' : 'blk';
+        tryQTE(f, kind);
+        f.pr.atk = f.pr.blk = 0;
+      }
+      return;          // 等待子弹结算
+    case 'atk':
+      f.t += dt;
+      if (!f.hitDone && f.t >= .12) { f.hitDone = true; meleeResolve(f, o); }
+      if (f.t >= .42) { f.st = 'idle'; }
+      return;
+    case 'draw':
+      f.t += dt;
+      if (f.t >= .45) { f.st = 'recover'; f.t = .35; fireBullet(f, 620, 27); if (f.ammo <= 0) f.t = .5; }
+      return;
+    case 'ready':
+      f.t += dt; f.cd -= dt; f.shotLock -= dt;
+      if (f.shotLock <= 0) { f.burstT += dt; if (f.burstT > .6) f.burst = 0; }
+      if (f.pr.draw > 0) { f.pr.draw = 0; f.st = 'recover'; f.t = .3; say(f.x, GY - 150, '收枪', '#ccc', 18); return; }
+      if (f.in.blk && f.blockCd <= 0) { f.st = 'block'; f.blockT = 0; f.pr.blk = 0; return; }
+      if (f.pr.atk > 0 && f.cd <= 0 && f.shotLock <= 0) {
+        f.pr.atk = 0; f.cd = .15; f.burst++; f.burstT = 0;
+        if (f.burst >= 3) { f.shotLock = .8; f.burst = 0; }
+        fireBullet(f, 1000, 27);
+      }
+      return;
+  }
+  // —— idle / block ——
+  if (f.st === 'block') {
+    f.blockT += dt;
+    if (!f.in.blk) { f.st = 'idle'; f.blockCd = .3; }
+    else return;
+  }
+  if (f.kind === 'cowboy' && (f.pr.atk > 0 || f.pr.draw > 0) && f.reload > 0) {
+    if (f.pr.atk > 0 || f.pr.draw > 0) say(f.x, GY - 150, '装填中…', '#ffb84a', 16);
+    f.pr.atk = f.pr.draw = 0;
+  }
+  if (f.pr.atk > 0) {
+    f.pr.atk = 0;
+    if (f.kind === 'samurai') { f.st = 'atk'; f.t = 0; f.hitDone = false; return; }
+    f.st = 'draw'; f.t = 0; return;
+  }
+  if (f.pr.draw > 0 && f.kind === 'cowboy') {
+    f.pr.draw = 0; f.pr.atk = 0; f.st = 'ready'; f.t = 0; f.cd = .12; f.burst = 0; f.shotLock = 0; sfx('tell'); say(f.x, GY - 160, '！', '#ff3b2f', 40); return;
+  }
+  if (f.in.blk && f.blockCd <= 0) { f.st = 'block'; f.blockT = 0; f.pr.blk = 0; return; }
+  const mv = f.in.r - f.in.l;
+  if (mv) f.x = Math.max(MINX, Math.min(MAXX, f.x + mv * 215 * dt));
+}
+
+/* ============ AI ============ */
+function aiThink(f, dt) {
+  const o = other(f), s = f.aiS, d = cfg.diff;
+  f.in.l = f.in.r = 0; f.in.blk = 0;
+  s.cool -= dt; s.turtle -= dt; s.blockHold -= dt;
+  if (phase !== 'fight' || !alive(o)) return;
+  if (s.blockHold > 0) { f.in.blk = 1; }
+  const dist = Math.abs(o.x - f.x), dir = Math.sign(o.x - f.x), idle = f.st === 'idle' || f.st === 'block';
+
+  // 应对子弹：武士在合适距离按攻击/格挡
+  for (const b of bullets) {
+    if (b.owner === f || b.dead || b.aiHandled) continue;
+    if (b.aiTrig === undefined) b.aiTrig = 70 + Math.random() * (210 - 90 * d);
+    if (Math.abs(b.x - f.x) < b.aiTrig) {
+      b.aiHandled = true;
+      if (Math.random() < .35 + .6 * d) {
+        if (Math.random() < .5) f.pr.atk = .12; else f.pr.blk = .12;
+        if (f.kind !== 'samurai') { f.in.blk = 1; s.blockHold = .5; }
+      }
+    }
+  }
+  // 应对近战：看到出招后延迟按格挡
+  if (o.kind === 'samurai' && o.st === 'atk' && dist < 140) {
+    if (s.react < 0 && Math.random() < .4 + .45 * d) s.react = .02 + Math.random() * (.2 - .1 * d);
+    else if (s.react < 0) s.react = 9;
+  } else if (o.st !== 'atk') s.react = -1;
+  if (s.react >= 0 && s.react < 9) { s.react -= dt; if (s.react < 0) { s.react = 9; s.blockHold = .45; f.in.blk = 1; } }
+  if (f.kind === 'cowboy' && f.st === 'ready') {
+    s.drawWait -= dt;
+    if (s.drawWait <= 0) {
+      if (s.volley > 0) { f.pr.atk = .12; s.volley--; s.planned--; s.drawWait = s.volley > 0 ? .2 : .6 + Math.random() * .6; }
+      else if (s.planned <= 0) f.pr.draw = .12;
+      else s.volley = Math.min(s.planned, 2 + (Math.random() < .5 ? 1 : 0));
+    }
+    return;
+  }
+  if (!idle) return;
+  if (f.in.blk) return;
+
+  const punish = o.st === 'stagger';
+  if (f.kind === 'samurai') {
+    if (o.kind === 'cowboy' && o.st === 'ready') { /* 红光提示：原地等待子弹 */ return; }
+    if (dist > 92) { const mv = dir; if (mv > 0) f.in.r = 1; else f.in.l = 1; }
+    else if (s.cool <= 0 || punish) { f.pr.atk = .12; s.cool = punish ? .05 : .5 + Math.random() * (1.1 - .5 * d); }
+    else if (s.turtle > 0 || Math.random() < .004) { s.turtle = Math.max(s.turtle, .4); f.in.blk = 1; }
+  } else { // 牛仔
+    const want = 400;
+    if (!punish && dist < want - 90 && f.x > MINX + 40 && f.x < MAXX - 40) { if (dir > 0) f.in.l = 1; else f.in.r = 1; }
+    else if (dist > want + 80) { if (dir > 0) f.in.r = 1; else f.in.l = 1; }
+    if (s.cool <= 0 || punish) {
+      if (f.reload > 0) { /* 装填中，不开枪 */ }
+      else if (Math.random() < .55 && !punish) { f.pr.draw = .12; s.drawWait = .4 + Math.random() * .4; s.planned = 3 + Math.floor(Math.random() * 4); s.volley = 0; }
+      else f.pr.atk = .12;
+      s.cool = (1.3 + Math.random() * 1.3) * (1.3 - .4 * d);
+    }
+    if (dist < 110 && o.st === 'atk') {}
+  }
+}
+
+/* ============ 子弹 / 全局更新 ============ */
+function updateBullets(dt) {
+  for (const b of bullets) {
+    if (b.dead) continue;
+    b.x += b.vx * dt;
+    if (b.x < -20 || b.x > W + 20) { b.dead = true; continue; }
+    const v = b.victim || other(b.owner);
+    if (b.qte) {                                   // 子弹时间：逼近后被斩断/挡开
+      if (Math.abs(b.x - v.x) <= 72) {
+        b.dead = true;
+        const cut = b.qte === 'atk';
+        spark(b.x, BULLET_Y, 34, cut ? '#ffffff' : '#ffe08a', 520);
+        for (const s of [-1, 1]) parts.push({ x: b.x, y: BULLET_Y, vx: s * 140 + b.vx * .1, vy: s * -120 - 80, life: .8, max: .8, col: '#ffd27a', sz: 4, g: 700 });
+        const postGain = v.chain ? 30 : 25;
+        say(v.x, GY - 170, cut ? '斩！' : '挡开！', '#fff', 56); banner = { txt: cut ? '劈开子弹！' : '挡开子弹！', sub: '牛仔架势 +' + postGain, col: '#ffe08a', life: 1.3 };
+        postAdd(b.owner, postGain); flash = .35; shake = 12; sfx('perfect');
+        if (v.st === 'qte') {
+          const ow = b.owner;
+          const more = v.kind === 'samurai' && ow.kind === 'cowboy' && !v.chain &&
+            ((ow.st === 'ready' && ow.shotLock <= 0 && ow.ammo > 0) || bullets.some(x => !x.dead && x !== b && x.owner === ow));
+          if (v.chain || more) {
+            v.chain = true; v.chainN++; v.chainT = 1.3;
+            const dir = Math.sign(ow.x - v.x), tx = v.x + dir * 100, lim = ow.x - dir * 75;
+            const tgt = dir > 0 ? Math.min(tx, lim) : Math.max(tx, lim);
+            v.dashTarget = Math.sign(tgt - v.x) === dir ? tgt : null;
+            banner = { txt: '连续弹反 ×' + v.chainN, sub: '继续按 J / K 弹开下一发！', col: '#ffe08a', life: 1.6 };
+          } else { v.st = 'recover'; v.t = .4; }
+        }
+      }
+      continue;
+    }
+    if (v.st === 'dead' || Math.abs(b.x - v.x) > 24) continue;
+    b.dead = true;
+    if (v.st === 'block') {
+      if (v.blockT < .15) { postAdd(b.owner, 20); v.perfectFx = .25; say(v.x, GY - 160, '完美格挡', '#ffe08a', 24); spark(b.x, BULLET_Y, 22, '#ffe08a', 400); sfx('perfect'); }
+      else { postAdd(v, 10); spark(b.x, BULLET_Y, 8, '#ddd'); sfx('block'); }
+    } else hurt(v, b.dmg, 8, Math.sign(b.vx), 160);
+  }
+  bullets = bullets.filter(b => !b.dead);
+}
+
+function isSlow() { return bullets.some(b => b.qte && !b.dead) || F.some(f => f.chain); }
+function endChain(f) {
+  const o = other(f), n = f.chainN;
+  f.chain = false; f.chainN = 0; f.chainT = 0;
+  if (f.st !== 'qte') return;
+  if (n >= 2 && alive(o)) {                       // 连弹成功 → 自动冲上去反击
+    const dir = Math.sign(o.x - f.x) || 1, tgt = o.x - dir * 80;
+    f.dashTarget = Math.abs(o.x - f.x) > 85 ? tgt : null;
+    f.st = 'atk'; f.t = 0; f.hitDone = false; f.face = dir;
+    banner = { txt: '反击！', sub: n + ' 连弹反成功', col: '#ff8a5c', life: 1.2 }; flash = .3;
+  } else { f.st = 'recover'; f.t = .4; }
+}
+function update(rdt) {
+  RDT = rdt;
+  const slow = isSlow();
+  const target = slow ? (F.some(f => f.chain) ? .2 : .1) : (phase === 'roundEnd' ? .3 : 1);
+  timeScale += (target - timeScale) * Math.min(1, rdt * 14);
+  const dt = rdt * timeScale;
+  zoom += ((slow ? 1.3 : 1) - zoom) * Math.min(1, rdt * 6);
+
+  phaseT -= rdt;
+  if (phase === 'intro' && phaseT <= 0) { phase = 'fight'; }
+  if (phase === 'roundEnd' && phaseT <= 0) {
+    if (wins[0] >= 2 || wins[1] >= 2) {
+      phase = 'matchEnd';
+      const w = wins[0] >= 2 ? 0 : 1;
+      document.getElementById('endtitle').textContent = (cfg.mode === 'ai' ? (w === 0 ? '你赢了！' : '你输了…') : '玩家 ' + (w + 1) + ' 获胜！');
+      document.getElementById('end').classList.remove('hidden');
+    } else { round++; startRound(); }
+  }
+  if (phase === 'intro') { F.forEach(f => f.anim += dt); }
+  else if (phase !== 'matchEnd' || true) {
+    F.forEach(f => { if (f.ai && phase === 'fight') aiThink(f, dt); });
+    F.forEach(f => updateFighter(f, dt));
+    updateBullets(dt);
+    F.forEach(f => {
+      if (!f.chain) return;
+      if (f.st !== 'qte') { f.chain = false; f.chainN = 0; return; }
+      f.chainT -= rdt;
+      const o = other(f), pending = bullets.some(b => !b.dead && b.owner === o);
+      const more = o.st === 'ready' && o.shotLock <= 0 && o.ammo > 0;
+      if (!pending && (f.chainT <= 0 || !more)) endChain(f);
+    });
+    ghosts.forEach(g => g.life -= rdt); ghosts = ghosts.filter(g => g.life > 0);
+  }
+  parts.forEach(p => { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += p.g * dt; p.life -= dt; });
+  parts = parts.filter(p => p.life > 0);
+  texts.forEach(t => { t.y -= 30 * rdt; t.life -= rdt; });
+  texts = texts.filter(t => t.life > 0);
+  if (banner) { banner.life -= rdt; if (banner.life <= 0) banner = null; }
+  shake = Math.max(0, shake - rdt * 40); flash = Math.max(0, flash - rdt);
+}
+
+/* ============ 绘制：背景 ============ */
+function drawBG(slow) {
+  const g = ctx.createLinearGradient(0, 0, 0, GY);
+  g.addColorStop(0, '#3b1a3a'); g.addColorStop(.45, '#c2503a'); g.addColorStop(1, '#f7b25a');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // 太阳
+  ctx.fillStyle = '#ffe3a0'; ctx.beginPath(); ctx.arc(480, GY - 120, 95, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(255,200,120,.25)'; ctx.beginPath(); ctx.arc(480, GY - 120, 150, 0, 7); ctx.fill();
+  // 远山
+  ctx.fillStyle = '#6b2a3a';
+  ctx.beginPath(); ctx.moveTo(0, GY);
+  [[0, 330], [120, 280], [260, 340], [380, 300], [560, 350], [700, 270], [840, 320], [960, 290]].forEach(p => ctx.lineTo(p[0], p[1]));
+  ctx.lineTo(W, GY); ctx.fill();
+  ctx.fillStyle = '#3d1a2b';
+  ctx.beginPath(); ctx.moveTo(0, GY);
+  [[0, 390], [160, 350], [300, 400], [520, 365], [680, 405], [820, 360], [960, 395]].forEach(p => ctx.lineTo(p[0], p[1]));
+  ctx.lineTo(W, GY); ctx.fill();
+  // 两侧剪影：竹子 / 仙人掌
+  ctx.fillStyle = INK; ctx.strokeStyle = INK; ctx.lineCap = 'round';
+  ctx.lineWidth = 7; [[30, 90], [58, 200], [900, 130], [930, 60]].forEach(([x, top]) => { ctx.beginPath(); ctx.moveTo(x, GY); ctx.lineTo(x + 4, top); ctx.stroke(); });
+  ctx.lineWidth = 2; [[30, 160], [58, 270], [900, 210], [930, 140]].forEach(([x, y]) => { ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 26, y - 12); ctx.stroke(); });
+  // 地面
+  const gg = ctx.createLinearGradient(0, GY, 0, H); gg.addColorStop(0, '#2b121b'); gg.addColorStop(1, '#0d0508');
+  ctx.fillStyle = gg; ctx.fillRect(0, GY, W, H - GY);
+  ctx.fillStyle = 'rgba(255,190,120,.35)'; ctx.fillRect(0, GY, W, 2);
+}
+
+/* ============ 绘制：人物剪影 ============ */
+const lerp = (a, b, t) => a + (b - a) * t;
+function pose(f) {
+  const bob = Math.sin(f.anim * 3) * 1.5;
+  if (f.kind === 'samurai') {
+    let hx = 20, hy = -82 + bob, ang = -.35, tilt = 0;
+    switch (f.st) {
+      case 'atk': {
+        if (f.t < .12) { const p = f.t / .12; ang = lerp(-.4, -2.5, p); hx = 10; hy = -110; tilt = -.08 * p; }
+        else { const p = Math.min(1, (f.t - .12) / .1), e = 1 - (1 - p) * (1 - p); ang = lerp(-2.5, .7, e); hx = lerp(10, 30, e); hy = lerp(-110, -92, e); tilt = .15 * e; }
+        break;
+      }
+      case 'block': hx = 22; hy = -100; ang = -1.35; break;
+      case 'qte': if (f.qk === 'atk') { hx = 10; hy = -110; ang = -2.4; tilt = -.08; } else { hx = 22; hy = -100; ang = -1.35; } break;
+      case 'recover': ang = .6; hx = 28; hy = -92; tilt = .1; break;
+      case 'hitstun': ang = .9; tilt = -.18; break;
+      case 'stagger': ang = 1.3; hx = 14; hy = -66; tilt = .32; break;
+    }
+    return { hx, hy, ang, tilt };
+  }
+  let hx = 20, hy = -80 + bob, ang = .8, tilt = 0;
+  switch (f.st) {
+    case 'draw': { const p = Math.min(1, f.t / .45); ang = lerp(1.2, 0, p); hx = lerp(14, 32, p); hy = lerp(-75, -100, p); break; }
+    case 'ready': ang = -.05; hx = 24; hy = -74; tilt = -.05; break;
+    case 'recover': ang = -.15; hx = 32; hy = -100; break;
+    case 'block': hx = 18; hy = -114; ang = -1.5; break;
+    case 'hitstun': ang = 1.2; tilt = -.18; break;
+    case 'stagger': ang = 1.4; hx = 12; hy = -66; tilt = .32; break;
+  }
+  return { hx, hy, ang, tilt };
+}
+
+function drawFighter(f) {
+  const p = pose(f), walking = (f.in.l || f.in.r) && (f.st === 'idle');
+  ctx.save();
+  ctx.translate(f.x, GY); ctx.scale(f.face, 1);
+  if (f.st === 'dead') { const k = Math.min(1, f.t * 2.2); ctx.rotate(-1.45 * k); }
+  else ctx.rotate(p.tilt);
+  const flashing = f.flashT > 0;
+  const col = flashing ? '#ffffff' : INK;
+  ctx.fillStyle = col; ctx.strokeStyle = col; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+  // 完美格挡 / 快拔提示光
+  if (f.perfectFx > 0) { ctx.fillStyle = `rgba(255,224,138,${f.perfectFx * 3})`; ctx.beginPath(); ctx.arc(24, -100, 40 * (1 + (.25 - f.perfectFx) * 3), 0, 7); ctx.fill(); ctx.fillStyle = col; }
+  if (f.st === 'ready') {
+    const a = .45 + .35 * Math.sin(f.anim * 30);
+    const rg = ctx.createRadialGradient(28, -80, 2, 28, -80, 60); rg.addColorStop(0, `rgba(255,40,30,${a})`); rg.addColorStop(1, 'rgba(255,40,30,0)');
+    ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(28, -80, 60, 0, 7); ctx.fill(); ctx.fillStyle = col;
+  }
+
+  // 腿
+  const sw = walking ? Math.sin(f.anim * 12) * 14 : 0, stance = (f.st === 'atk' || f.st === 'draw' || f.st === 'block' || f.st === 'ready') ? 9 : 0;
+  ctx.lineWidth = 10;
+  ctx.beginPath(); ctx.moveTo(-2, -58); ctx.lineTo(-10 + sw - stance, 0); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(2, -58); ctx.lineTo(10 - sw + stance, 0); ctx.stroke();
+
+  if (f.kind === 'samurai') {
+    // 袴 + 身体
+    ctx.beginPath(); ctx.moveTo(-12, -66); ctx.lineTo(12, -66); ctx.lineTo(20 + stance, -4); ctx.lineTo(-20 - stance, -4); ctx.closePath(); ctx.fill();
+    ctx.lineWidth = 20; ctx.beginPath(); ctx.moveTo(0, -62); ctx.lineTo(0, -106); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, -124, 11, 0, 7); ctx.fill();                       // 头
+    ctx.beginPath(); ctx.ellipse(-8, -138, 8, 5, -.4, 0, 7); ctx.fill();           // 发髻
+    ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(-10, -73); ctx.lineTo(-30, -60); ctx.stroke(); // 腰间鞘
+  } else {
+    // 长风衣
+    ctx.beginPath(); ctx.moveTo(-11, -108); ctx.lineTo(11, -108); ctx.lineTo(17 + stance * .6, -22); ctx.lineTo(-17 - stance * .6, -22); ctx.closePath(); ctx.fill();
+    ctx.lineWidth = 8; ctx.beginPath(); ctx.moveTo(-14, -22); ctx.lineTo(-24, -10); ctx.stroke();
+    ctx.beginPath(); ctx.arc(0, -122, 10, 0, 7); ctx.fill();                       // 头
+    ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(-24, -130); ctx.lineTo(24, -130); ctx.stroke(); // 帽檐
+    ctx.beginPath(); ctx.moveTo(-11, -130); ctx.lineTo(-9, -150); ctx.lineTo(9, -150); ctx.lineTo(11, -130); ctx.closePath(); ctx.fill(); // 帽冠
+  }
+
+  // 手臂 + 武器
+  ctx.lineWidth = 7; ctx.beginPath(); ctx.moveTo(2, -104); ctx.lineTo(p.hx, p.hy); ctx.stroke();
+  if (f.kind === 'samurai') {
+    if (f.st === 'atk' && f.t > .1 && f.t < .3) {                       // 斩击残影
+      ctx.save(); ctx.strokeStyle = `rgba(255,255,255,${(.3 - f.t) * 4})`; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(4, -104, 82, -2.4, .7); ctx.stroke(); ctx.restore();
+    }
+    const tx = p.hx + Math.cos(p.ang) * 80, ty = p.hy + Math.sin(p.ang) * 80;
+    if (f.perfectFx > 0) { ctx.strokeStyle = '#ffe08a'; ctx.lineWidth = 9; ctx.beginPath(); ctx.moveTo(p.hx, p.hy); ctx.lineTo(tx, ty); ctx.stroke(); }
+    ctx.strokeStyle = col; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(p.hx - Math.cos(p.ang) * 14, p.hy - Math.sin(p.ang) * 14); ctx.lineTo(tx, ty); ctx.stroke();
+    ctx.lineWidth = 2; ctx.strokeStyle = flashing ? '#fff' : 'rgba(255,240,210,.55)'; ctx.beginPath(); ctx.moveTo(p.hx + Math.cos(p.ang) * 12, p.hy + Math.sin(p.ang) * 12 - 1); ctx.lineTo(tx, ty - 1); ctx.stroke();
+  } else {
+    const gx = p.hx + Math.cos(p.ang) * 20, gy = p.hy + Math.sin(p.ang) * 20;
+    ctx.strokeStyle = col; ctx.lineWidth = 6; ctx.beginPath(); ctx.moveTo(p.hx, p.hy); ctx.lineTo(gx, gy); ctx.stroke();
+    ctx.lineWidth = 7; ctx.beginPath(); ctx.moveTo(p.hx, p.hy); ctx.lineTo(p.hx - 2, p.hy + 10); ctx.stroke();
+    if (f.muz > 0) {
+      ctx.fillStyle = '#ffd54a'; ctx.beginPath();
+      for (let i = 0; i < 8; i++) { const a = i * .785, r = i % 2 ? 7 : 20; ctx.lineTo(gx + 4 + Math.cos(a) * r, gy + Math.sin(a) * r); } ctx.fill();
+    }
+  }
+  ctx.restore();
+
+  // 破防晕眩星
+  if (f.st === 'stagger') {
+    for (let i = 0; i < 3; i++) {
+      const a = f.anim * 6 + i * 2.09;
+      ctx.fillStyle = '#ffd54a'; ctx.font = '18px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText('★', f.x + Math.cos(a) * 24, GY - 148 + Math.sin(a) * 6);
+    }
+  }
+}
+
+function drawQteHint() {
+  F.forEach(f => {
+    if (f.kind !== 'samurai' || f.st === 'dead') return;
+    bullets.forEach(b => {
+      if (!qteTarget(f, b)) return;
+      const chain = f.st === 'qte' && f.chain;
+      const d = Math.abs(b.x - f.x), p = qteChance(d), pct = Math.round(p * 100);
+      const col = b.rolled ? '#ff4444' : (p >= .7 ? '#59ff8a' : p >= .45 ? '#ffd54a' : '#ff6b5a'), dir = Math.sign(b.x - f.x);
+      // 最佳时机刻度线
+      ctx.save(); ctx.strokeStyle = 'rgba(89,255,138,.8)'; ctx.lineWidth = 3; ctx.setLineDash([6, 5]);
+      ctx.beginPath(); ctx.moveTo(f.x + dir * 95, BULLET_Y - 50); ctx.lineTo(f.x + dir * 95, GY); ctx.stroke(); ctx.setLineDash([]);
+      // 子弹外圈 + 实时成功率
+      ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(b.x, BULLET_Y, 16 + Math.sin(performance.now() / 60) * 2, 0, 7); ctx.stroke();
+      ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center'; ctx.lineWidth = 4; ctx.strokeStyle = '#000';
+      const label = b.rolled ? '失误 ×' : (chain ? '连击 ×' + (f.chainN + 1) + '！' + pct + '%' : '按！ ' + pct + '%');
+      ctx.strokeText(label, b.x, BULLET_Y - 30); ctx.fillStyle = col; ctx.fillText(label, b.x, BULLET_Y - 30);
+      ctx.restore();
+    });
+  });
+}
+
+function drawBullets(slow) {
+  bullets.forEach(b => {
+    const dir = Math.sign(b.vx), len = b.qte ? 60 : 34;
+    ctx.save();
+    const g = ctx.createLinearGradient(b.x, 0, b.x - dir * len, 0); g.addColorStop(0, '#fff'); g.addColorStop(1, 'rgba(255,200,80,0)');
+    ctx.strokeStyle = g; ctx.lineWidth = b.qte ? 7 : 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(b.x, BULLET_Y); ctx.lineTo(b.x - dir * len, BULLET_Y); ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.shadowColor = '#ffb03a'; ctx.shadowBlur = 14;
+    ctx.beginPath(); ctx.arc(b.x, BULLET_Y, b.qte ? 6 : 4, 0, 7); ctx.fill();
+    ctx.restore();
+  });
+}
+
+/* ============ 绘制：HUD ============ */
+function bar(x, y, w, h, v, col, right, bg = 'rgba(0,0,0,.55)') {
+  ctx.fillStyle = bg; ctx.fillRect(x, y, w, h);
+  const ww = w * Math.max(0, v) / 100; ctx.fillStyle = col;
+  ctx.fillRect(right ? x + w - ww : x, y, ww, h);
+  ctx.strokeStyle = 'rgba(255,255,255,.35)'; ctx.lineWidth = 1; ctx.strokeRect(x + .5, y + .5, w - 1, h - 1);
+}
+function drawHUD() {
+  ctx.textBaseline = 'alphabetic';
+  F.forEach(f => {
+    const right = f.i === 1, x = right ? 550 : 30, w = 380;
+    bar(x, 26, w, 18, f.hp, f.hp > 30 ? '#e0443a' : '#ff8a2a', right);
+    const near = f.posture > 75 && Math.floor(performance.now() / 120) % 2;
+    bar(x, 49, w, 9, f.posture, near ? '#fff' : '#f0b83a', right);
+    ctx.font = 'bold 15px sans-serif'; ctx.fillStyle = '#fff'; ctx.textAlign = right ? 'right' : 'left';
+    const nm = (f.ai ? '电脑 ' : '玩家' + (f.i + 1) + ' ') + NAMES[f.kind];
+    ctx.fillText(nm, right ? x + w : x, 20);
+    ctx.font = '11px sans-serif'; ctx.fillStyle = '#e8c98a'; ctx.fillText('架势', right ? x + w : x, 74);
+    if (f.kind === 'cowboy') {
+      for (let k = 0; k < 6; k++) {
+        const px = right ? x + w - 8 - k * 18 : x + 8 + k * 18;
+        ctx.fillStyle = k < f.ammo ? '#ffd54a' : 'rgba(0,0,0,.55)'; ctx.strokeStyle = '#ffd54a'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(px, 92, 6, 0, 7); ctx.fill(); ctx.stroke();
+      }
+      if (f.reload > 0) { bar(right ? x + w - 130 - 110 : x + 130, 87, 110, 8, (1 - f.reload / 3) * 100, '#7fe3ff', false); ctx.font = '11px sans-serif'; ctx.fillStyle = '#9fe6ff'; ctx.textAlign = right ? 'right' : 'left'; ctx.fillText('装填中', right ? x + w - 130 - 116 : x + 130 + 116 + 2, 96); ctx.textAlign = 'center'; }
+      else if (f.st === 'ready' && f.shotLock > 0) { ctx.font = '11px sans-serif'; ctx.fillStyle = '#ffb84a'; ctx.textAlign = right ? 'right' : 'left'; ctx.fillText('稳枪中…', right ? x + w - 130 : x + 130, 96); ctx.textAlign = 'center'; }
+    }
+    for (let k = 0; k < 2; k++) {
+      ctx.fillStyle = k < wins[f.i] ? '#ffd54a' : 'rgba(0,0,0,.5)'; ctx.strokeStyle = '#ffd54a';
+      ctx.beginPath(); ctx.arc(right ? x + w - 50 - k * 18 : x + 50 + k * 18, 70, 5, 0, 7); ctx.fill(); ctx.stroke();
+    }
+  });
+  ctx.textAlign = 'center'; ctx.font = 'bold 14px sans-serif'; ctx.fillStyle = '#fff';
+  ctx.fillText('第 ' + round + ' 回合', W / 2, 40);
+  ctx.font = 'bold 22px sans-serif'; ctx.fillText('VS', W / 2, 66);
+
+  const big = (t, col = '#fff', s = 80) => {
+    ctx.font = `900 ${s}px "PingFang SC","Microsoft YaHei",sans-serif`; ctx.fillStyle = col; ctx.strokeStyle = '#000'; ctx.lineWidth = 8; ctx.lineJoin = 'round';
+    ctx.strokeText(t, W / 2, 270); ctx.fillText(t, W / 2, 270);
+  };
+  if (phase === 'intro') big(phaseT > .6 ? '第 ' + round + ' 回合' : '开战！', phaseT > .6 ? '#fff' : '#ff5a3c', 70);
+  if (phase === 'roundEnd') { const w = F.find(f => f.st !== 'dead'); big(w ? (w.ai ? '电脑' : '玩家' + (w.i + 1)) + ' 胜' : '平局', '#ffd54a', 64); }
+
+  if (phase === 'fight' && round === 1) {
+    ctx.font = '12px sans-serif'; ctx.fillStyle = 'rgba(255,255,255,.7)'; ctx.textAlign = 'center';
+    ctx.fillText('A/D 移动 · J 攻击 · K 格挡（刚按下=完美格挡） · L 拔枪姿势（姿势中 J 连射）', W / 2, H - 14);
+  }
+}
+
+function render(slow) {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, W, H);
+  // 镜头：震动 + 子弹时间缩放
+  const sx = (Math.random() - .5) * shake, sy = (Math.random() - .5) * shake;
+  const cx = slow ? ((bullets.find(b => b.qte && !b.dead)?.victim || F.find(f => f.chain))?.x ?? W / 2) : W / 2;
+  ctx.translate(W / 2 + sx, GY - 60 + sy); ctx.scale(zoom, zoom); ctx.translate(-lerp(W / 2, cx, zoom > 1 ? (zoom - 1) / .3 : 0), -(GY - 60));
+  drawBG(slow);
+  ghosts.forEach(g => { ctx.globalAlpha = g.life / .25 * .4; drawFighter(g.s); });
+  ctx.globalAlpha = 1;
+  F.forEach(drawFighter);
+  drawBullets(slow);
+  drawQteHint();
+  parts.forEach(p => { ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = p.col; ctx.fillRect(p.x, p.y, p.sz, p.sz); });
+  ctx.globalAlpha = 1;
+  texts.forEach(t => { ctx.globalAlpha = Math.min(1, t.life / .4); ctx.font = `bold ${t.size}px "PingFang SC","Microsoft YaHei",sans-serif`; ctx.textAlign = 'center'; ctx.lineWidth = 4; ctx.strokeStyle = '#000'; ctx.strokeText(t.txt, t.x, t.y); ctx.fillStyle = t.col; ctx.fillText(t.txt, t.x, t.y); });
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (slow || timeScale < .6) {            // 子弹时间暗角 + 冷色滤镜
+    const v = ctx.createRadialGradient(W / 2, H / 2, 150, W / 2, H / 2, 560); v.addColorStop(0, 'rgba(20,40,70,.0)'); v.addColorStop(1, 'rgba(0,0,0,.65)');
+    ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(80,140,255,.10)'; ctx.fillRect(0, 0, W, H);
+  }
+  if (banner) {
+    const a = Math.min(1, banner.life / .3);
+    ctx.save(); ctx.globalAlpha = a; ctx.textAlign = 'center'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000'; ctx.lineWidth = 8;
+    ctx.font = '900 64px "PingFang SC","Microsoft YaHei",sans-serif'; ctx.strokeText(banner.txt, W / 2, 190); ctx.fillStyle = banner.col; ctx.fillText(banner.txt, W / 2, 190);
+    ctx.font = 'bold 22px "PingFang SC","Microsoft YaHei",sans-serif'; ctx.lineWidth = 5; ctx.strokeText(banner.sub, W / 2, 225); ctx.fillStyle = '#fff'; ctx.fillText(banner.sub, W / 2, 225);
+    ctx.restore();
+  }
+  if (flash > 0) { ctx.fillStyle = `rgba(255,255,255,${flash * 1.6})`; ctx.fillRect(0, 0, W, H); }
+  if (F.length) drawHUD();
+}
+
+/* ============ 主循环 ============ */
+let last = performance.now();
+function loop(now) {
+  const rdt = Math.min(.033, (now - last) / 1000); last = now;
+  if (phase === 'menu') { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); drawBG(false); }
+  else { update(rdt); render(isSlow()); }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
